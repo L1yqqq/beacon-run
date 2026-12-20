@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Beacon Run: Against the Storm — a single-file offline night flight game. Three rescue missions, limited fuel, a coastline waiting for light.">
+<title>Beacon Run: Against the Storm — relight the coast</title>
+<style>
+html,body{margin:0;height:100%;background:#050a18;overflow:hidden;font-family:Georgia,serif}
+#wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse at 50% 120%,#123 0,#050a18 60%)}
+canvas{max-width:100vw;max-height:100vh;box-shadow:0 0 60px #000;border-radius:6px}
+</style></head><body><div id="wrap"><canvas id="c" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const W=1280,H=720,TAU=Math.PI*2;
+const clamp=(v,a,b)=>v<a?a:v>b?b:v,lerp=(a,b,t)=>a+(b-a)*t;
+let seed=7;const rnd=()=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff};
+const MISSIONS=[
+ {name:'Mission 1 · First Light',beacons:3,wind:0.35,fuel:100,storm:0.25,brief:'Relight 3 lighthouses. Fly through each gold ring.'},
+ {name:'Mission 2 · Storm Crossing',beacons:4,wind:0.8,fuel:92,storm:0.65,brief:'Headwinds rise. Watch the forecast, guard your fuel.'},
+ {name:'Mission 3 · The Long Dark',beacons:5,wind:1.25,fuel:86,storm:1,brief:'Five dark towers in a full gale. Every drop counts.'}];
+let state='start',mission=0,score=0,lit=0,time=0,shake=0,flash=0,msg='',msgT=0;
+let plane,towers,cans,parts,rain,stars,clouds,windNow,windNext,windTimer;
+const keys={};
+addEventListener('keydown',e=>{keys[e.code]=true;if(['ArrowUp','ArrowDown','Space'].includes(e.code))e.preventDefault();
+ if(e.code==='Enter'||e.code==='Space'){if(state==='start')startMission(0);else if(state==='brief')state='play';else if(state==='end')startMission(0);else if(state==='clear'){mission<2?startMission(mission+1):state='end';}}
+ if(e.code==='KeyM')muted=!muted;});
+addEventListener('keyup',e=>keys[e.code]=false);
+let mouseY=null;cv.addEventListener('pointermove',e=>{const r=cv.getBoundingClientRect();mouseY=(e.clientY-r.top)/r.height*H});
+cv.addEventListener('pointerdown',()=>{initAudio();if(state==='start')startMission(0);else if(state==='brief')state='play';else if(state==='clear'){mission<2?startMission(mission+1):state='end'}else if(state==='end')startMission(0)});
+
+// ---- WebAudio: engine hum, chimes, thunder, all synthesized ----
+let AC=null,engOsc=null,engGain=null,muted=false;
+function initAudio(){if(AC)return;try{AC=new(window.AudioContext||window.webkitAudioContext)();
+ engOsc=AC.createOscillator();engOsc.type='sawtooth';engGain=AC.createGain();engGain.gain.value=0;
+ const f=AC.createBiquadFilter();f.type='lowpass';f.frequency.value=420;
+ engOsc.connect(f).connect(engGain).connect(AC.destination);engOsc.start();}catch(e){}}
+function tone(fr,dur,type,vol,slide){if(!AC||muted)return;const o=AC.createOscillator(),g=AC.createGain();
+ o.type=type||'sine';o.frequency.value=fr;if(slide)o.frequency.exponentialRampToValueAtTime(slide,AC.currentTime+dur);
+ g.gain.setValueAtTime(vol||0.12,AC.currentTime);g.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+dur);
+ o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+dur)}
+function thunder(){if(!AC||muted)return;const b=AC.createBuffer(1,AC.sampleRate*1.2,AC.sampleRate),d=b.getChannelData(0);
+ for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*(1-i/d.length);
+ const s=AC.createBufferSource();s.buffer=b;const f=AC.createBiquadFilter();f.type='lowpass';f.frequency.value=140;
+ const g=AC.createGain();g.gain.value=0.5;s.connect(f).connect(g).connect(AC.destination);s.start()}
+
+function startMission(m){mission=m;const M=MISSIONS[m];lit=0;time=0;
+ plane={x:300,y:330,vy:0,speed:150,throttle:0.55,fuel:M.fuel,hull:3,dist:0,heading:92};
+ towers=[];for(let i=0;i<M.beacons;i++)towers.push({x:1500+i*1900+rnd()*500,ringY:210+rnd()*260,lit:false,passed:false,h:150+rnd()*90});
+ cans=[];for(let i=0;i<M.beacons+2;i++)cans.push({x:1100+i*1500+rnd()*700,y:170+rnd()*330,taken:false});
+ parts=[];windNow=0;windNext=(rnd()*2-1)*M.wind;windTimer=6;state='brief';}
+stars=Array.from({length:170},()=>({x:rnd()*W,y:rnd()*430,r:rnd()*1.6+0.4,tw:rnd()*TAU}));
+clouds=Array.from({length:16},()=>({x:rnd()*W,y:30+rnd()*230,s:0.6+rnd()*1.5,v:0.15+rnd()*0.4}));
+rain=Array.from({length:220},()=>({x:rnd()*W,y:rnd()*H,l:9+rnd()*14}));
+function coastY(x){return 560+Math.sin(x*0.0016)*38+Math.sin(x*0.0047+2)*20}
+function say(t){msg=t;msgT=2.6}
+
+function update(dt){time+=dt;if(msgT>0)msgT-=dt;if(flash>0)flash-=dt*2;if(shake>0)shake-=dt*22;
+ for(const c of clouds){c.x-=c.v*(state==='play'?plane.speed/60:0.4);if(c.x<-260){c.x=W+80;c.y=30+rnd()*230}}
+ if(state!=='play')return;
+ const M=MISSIONS[mission];
+ // throttle + fuel: speed is a decision, not a gift
+ if(keys.KeyW||keys.ArrowRight)plane.throttle=clamp(plane.throttle+dt*0.7,0.15,1);
+ if(keys.KeyS||keys.ArrowLeft)plane.throttle=clamp(plane.throttle-dt*0.7,0.15,1);
+ const targetSpeed=95+plane.throttle*175;
+ plane.speed=lerp(plane.speed,targetSpeed,dt*0.9);
+ plane.fuel-=dt*(0.55+plane.throttle*1.65);
+ // wind forecast: next gust is shown before it arrives
+ windTimer-=dt;if(windTimer<0){windNow=windNext;windNext=(rnd()*2-1)*M.wind;windTimer=5+rnd()*4;
+   if(Math.abs(windNow)>0.75){say(windNow>0?'TAILWIND GUST':'HEADWIND GUST');thunder();flash=0.7;shake=3}}
+ const ground=plane.speed*(1+windNow*0.28);
+ plane.dist+=ground*dt;
+ // pitch: keys or mouse, storm turbulence fights you
+ let pitch=0;if(keys.ArrowUp)pitch-=1;if(keys.ArrowDown)pitch+=1;
+ if(mouseY!==null&&!keys.ArrowUp&&!keys.ArrowDown)pitch=clamp((mouseY-plane.y)/130,-1,1);
+ const turb=Math.sin(time*7.3)*M.storm*46+Math.sin(time*13.1)*M.storm*22;
+ plane.vy=lerp(plane.vy,pitch*265+turb,dt*5);
+ plane.y+=plane.vy*dt;
+ plane.heading=92+clamp(plane.vy*0.09,-24,24)+windNow*6;
+ if(plane.y<70){plane.y=70;plane.vy=Math.max(0,plane.vy)}
+ const gy=coastY(plane.dist+plane.x)-16;
+ if(plane.y>gy){plane.y=gy;if(plane.vy>150){hurt('Hard scrape on the cliffs!')}plane.vy=-60}
+ // towers + rings
+ for(const t of towers){const sx=t.x-plane.dist;
+  if(!t.passed&&sx<plane.x-40){t.passed=true;
+   if(Math.abs(plane.y-t.ringY)<64&&!t.lit){t.lit=true;lit++;score+=400+Math.round(plane.fuel);
+     say('LIGHTHOUSE RELIT  '+lit+' / '+M.beacons);tone(660,0.5,'sine',0.16,990);setTimeout(()=>tone(990,0.7,'sine',0.14,1320),140);
+     burst(sx+40,t.ringY,'#ffd76a',42);}
+   else if(!t.lit){say('Ring missed — circle back is impossible. Fly on.');tone(220,0.4,'triangle',0.12,160);t.x=plane.dist+2600+rnd()*600;t.passed=false;t.ringY=210+rnd()*260}}}
+ for(const c of cans){const sx=c.x-plane.dist;
+  if(!c.taken&&Math.abs(sx-plane.x)<52&&Math.abs(c.y-plane.y)<52){c.taken=true;plane.fuel=clamp(plane.fuel+26,0,110);
+    say('+26 FUEL');tone(520,0.3,'sine',0.13,780);burst(sx,c.y,'#7fe0a8',20)}}
+ for(const p of parts){p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=130*dt;p.life-=dt}
+ parts=parts.filter(p=>p.life>0);
+ if(plane.fuel<=0){plane.fuel=0;state='end';say('Out of fuel over a dark coast.')}
+ if(lit>=M.beacons){score+=Math.round(plane.fuel)*4;state=mission<2?'clear':'end';
+   if(state==='end')say('THE COAST IS LIT');tone(523,0.6,'sine',0.15);setTimeout(()=>tone(784,0.9,'sine',0.15),200)}
+ if(AC&&engGain){engGain.gain.value=muted?0:0.028+plane.throttle*0.05;engOsc.frequency.value=52+plane.throttle*66}
+}
+function hurt(t){plane.hull--;shake=7;say(t);tone(140,0.5,'sawtooth',0.16,70);burst(plane.x,plane.y,'#ff9a5c',26);
+ if(plane.hull<=0)state='end'}
+function burst(x,y,col,n){for(let i=0;i<n;i++){const a=rnd()*TAU,s=40+rnd()*190;
+ parts.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-40,life:0.7+rnd()*0.8,col,r:1.6+rnd()*2.6})}}
+
+function drawPlane(x,y,tilt){ctx.save();ctx.translate(x,y);ctx.rotate(tilt);
+ const grd=ctx.createLinearGradient(0,-16,0,16);grd.addColorStop(0,'#f4e3b2');grd.addColorStop(0.55,'#c8553d');grd.addColorStop(1,'#7e2f22');
+ ctx.fillStyle=grd;ctx.beginPath();ctx.moveTo(58,0);ctx.quadraticCurveTo(30,-13,-6,-11);ctx.lineTo(-46,-7);
+ ctx.lineTo(-58,-24);ctx.lineTo(-44,-24);ctx.lineTo(-34,-8);ctx.lineTo(-52,4);ctx.quadraticCurveTo(-20,13,24,11);
+ ctx.quadraticCurveTo(50,8,58,0);ctx.fill();
+ ctx.fillStyle='#8c3a2a';ctx.beginPath();ctx.moveTo(-4,-6);ctx.lineTo(-26,26);ctx.lineTo(-6,28);ctx.lineTo(16,-2);ctx.closePath();ctx.fill();
+ ctx.fillStyle='#a8452f';ctx.beginPath();ctx.moveTo(2,-9);ctx.lineTo(-14,-30);ctx.lineTo(2,-31);ctx.lineTo(20,-8);ctx.closePath();ctx.fill();
+ ctx.fillStyle='#bfe8ff';ctx.beginPath();ctx.ellipse(22,-8,15,7,-0.15,0,TAU);ctx.fill();
+ ctx.strokeStyle='#fff3c4';ctx.lineWidth=2;ctx.beginPath();ctx.arc(22,-8,15,Math.PI*1.05,Math.PI*1.75);ctx.stroke();
+ // lit cockpit instruments glow
+ ctx.fillStyle='#ffe9a3';for(let i=0;i<3;i++){ctx.beginPath();ctx.arc(14+i*8,-6,2.1,0,TAU);ctx.fill()}
+ // spinning prop + nav lights + supply crate slung below
+ ctx.strokeStyle='rgba(240,240,255,0.55)';ctx.lineWidth=3;const pa=time*46;
+ ctx.beginPath();ctx.moveTo(60,Math.sin(pa)*24);ctx.lineTo(60,-Math.sin(pa)*24);ctx.stroke();
+ ctx.fillStyle='#ff4d4d';ctx.beginPath();ctx.arc(-14,-30,3.4,0,TAU);ctx.fill();
+ ctx.fillStyle='#4dff88';ctx.beginPath();ctx.arc(-6,28,3.4,0,TAU);ctx.fill();
+ ctx.strokeStyle='rgba(255,255,255,0.7)';ctx.lineWidth=1.6;
+ ctx.beginPath();ctx.moveTo(-8,10);ctx.lineTo(-4,34);ctx.moveTo(18,10);ctx.lineTo(10,34);ctx.stroke();
+ ctx.fillStyle='#8a6b3f';ctx.fillRect(-8,34,24,17);ctx.strokeStyle='#5d4626';ctx.strokeRect(-8,34,24,17);
+ ctx.beginPath();ctx.moveTo(-8,34);ctx.lineTo(16,51);ctx.moveTo(16,34);ctx.lineTo(-8,51);ctx.stroke();
+ ctx.restore()}
+
+function drawTower(sx,t){const gy=coastY(t.x);ctx.save();ctx.translate(sx,0);
+ ctx.fillStyle='#1b2438';ctx.beginPath();ctx.moveTo(-46,H);ctx.lineTo(-20,gy-6);ctx.lineTo(30,gy-10);ctx.lineTo(58,H);ctx.closePath();ctx.fill();
+ for(let i=0;i<6;i++){ctx.fillStyle=i%2?'#e8e2d4':'#b23a2e';
+  const y0=gy-6-i*((t.h)/6),w0=30-i*2.6;ctx.beginPath();ctx.moveTo(-w0/2,y0);ctx.lineTo(w0/2,y0);
+  ctx.lineTo(w0/2-2,y0-t.h/6);ctx.lineTo(-w0/2+2,y0-t.h/6);ctx.closePath();ctx.fill()}
+ const topY=gy-6-t.h;ctx.fillStyle='#232c44';ctx.fillRect(-13,topY-16,26,16);
+ if(t.lit){const beam=ctx.createLinearGradient(0,topY-8,430,topY-90);
+   beam.addColorStop(0,'rgba(255,230,150,0.55)');beam.addColorStop(1,'rgba(255,230,150,0)');
+   ctx.fillStyle=beam;ctx.save();ctx.rotate(Math.sin(time*0.7+t.x)*0.16);
+   ctx.beginPath();ctx.moveTo(0,topY-8);ctx.lineTo(440,topY-110);ctx.lineTo(440,topY+70);ctx.closePath();ctx.fill();ctx.restore();
+   const glow=ctx.createRadialGradient(0,topY-8,2,0,topY-8,90);
+   glow.addColorStop(0,'rgba(255,240,180,0.95)');glow.addColorStop(1,'rgba(255,240,180,0)');
+   ctx.fillStyle=glow;ctx.beginPath();ctx.arc(0,topY-8,90,0,TAU);ctx.fill()}
+ ctx.fillStyle=t.lit?'#fff2b0':'#39435e';ctx.beginPath();ctx.arc(0,topY-8,7,0,TAU);ctx.fill();
+ ctx.restore();
+ // target ring ahead of the tower
+ if(!t.lit){const rx=sx-150,ry=t.ringY,pulse=1+Math.sin(time*4)*0.05;
+  ctx.save();ctx.translate(rx,ry);ctx.scale(0.42*pulse,pulse);
+  ctx.strokeStyle='rgba(255,205,80,0.28)';ctx.lineWidth=17;ctx.beginPath();ctx.arc(0,0,64,0,TAU);ctx.stroke();
+  ctx.strokeStyle='#ffd76a';ctx.lineWidth=7;ctx.beginPath();ctx.arc(0,0,64,0,TAU);ctx.stroke();
+  ctx.fillStyle='#fff3c4';for(let i=0;i<8;i++){const a=i/8*TAU+time*0.9;
+   ctx.beginPath();ctx.arc(Math.cos(a)*64,Math.sin(a)*64,4.4,0,TAU);ctx.fill()}
+  ctx.restore()}}
+
+function draw(){ctx.save();if(shake>0)ctx.translate((rnd()-0.5)*shake,(rnd()-0.5)*shake);
+ const sky=ctx.createLinearGradient(0,0,0,H);
+ sky.addColorStop(0,'#060d24');sky.addColorStop(0.55,'#0d1d3d');sky.addColorStop(0.8,'#173a5e');sky.addColorStop(1,'#0a2e44');
+ ctx.fillStyle=sky;ctx.fillRect(-12,-12,W+24,H+24);
+ for(const s of stars){ctx.globalAlpha=0.35+0.6*Math.abs(Math.sin(time+s.tw));ctx.fillStyle='#dfeaff';
+  ctx.beginPath();ctx.arc(s.x,s.y,s.r,0,TAU);ctx.fill()}
+ ctx.globalAlpha=1;
+ // moon with halo
+ const mg=ctx.createRadialGradient(1090,104,8,1090,104,120);
+ mg.addColorStop(0,'rgba(240,246,255,0.9)');mg.addColorStop(0.25,'rgba(200,220,255,0.25)');mg.addColorStop(1,'rgba(200,220,255,0)');
+ ctx.fillStyle=mg;ctx.beginPath();ctx.arc(1090,104,120,0,TAU);ctx.fill();
+ ctx.fillStyle='#eef3ff';ctx.beginPath();ctx.arc(1090,104,34,0,TAU);ctx.fill();
+ ctx.fillStyle='rgba(180,195,225,0.5)';ctx.beginPath();ctx.arc(1078,94,7,0,TAU);ctx.arc(1102,116,5,0,TAU);ctx.fill();
+ // storm clouds
+ for(const c of clouds){ctx.fillStyle='rgba(16,24,46,0.88)';
+  for(const[dx,dy,r]of[[0,0,52],[-44,10,38],[46,8,42],[8,-20,40]]){
+   ctx.beginPath();ctx.ellipse(c.x+dx*c.s,c.y+dy*c.s,r*c.s,r*0.52*c.s,0,0,TAU);ctx.fill()}
+  ctx.fillStyle='rgba(90,120,180,0.20)';
+  ctx.beginPath();ctx.ellipse(c.x,c.y+16*c.s,58*c.s,16*c.s,0,0,TAU);ctx.fill()}
+ const dist=plane?plane.dist:time*40;
+ // far headlands
+ ctx.fillStyle='#10233f';ctx.beginPath();ctx.moveTo(0,H);
+ for(let x=0;x<=W;x+=32)ctx.lineTo(x,coastY(dist*0.35+x)+46);ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+ // sea with moon glitter
+ const sea=ctx.createLinearGradient(0,540,0,H);sea.addColorStop(0,'#0d3350');sea.addColorStop(1,'#061a2e');
+ ctx.fillStyle=sea;ctx.beginPath();ctx.moveTo(0,H);
+ for(let x=0;x<=W;x+=24)ctx.lineTo(x,coastY(dist+x)+54+Math.sin(time*2+x*0.05)*3);
+ ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+ ctx.strokeStyle='rgba(190,225,255,0.35)';ctx.lineWidth=2;
+ for(let i=0;i<26;i++){const gx=980+rnd()*220-((dist*0.6+i*97)%260),gy2=612+((i*53)%92);
+  ctx.beginPath();ctx.moveTo(gx,gy2);ctx.lineTo(gx+16+rnd()*30,gy2);ctx.stroke()}
+ // near coast terrain
+ ctx.fillStyle='#16283f';ctx.beginPath();ctx.moveTo(0,H);
+ for(let x=0;x<=W;x+=20)ctx.lineTo(x,coastY(dist+x));ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+ ctx.strokeStyle='rgba(150,200,235,0.5)';ctx.lineWidth=2.5;ctx.beginPath();
+ for(let x=0;x<=W;x+=20){const y=coastY(dist+x);x===0?ctx.moveTo(x,y):ctx.lineTo(x,y)}ctx.stroke();
+ // pine silhouettes + village windows on the coast
+ for(let i=0;i<34;i++){const wx=((i*173-dist)%(W+80)+W+80)%(W+80)-40,wy=coastY(dist+wx);
+  ctx.fillStyle='#0a1a2c';ctx.beginPath();ctx.moveTo(wx,wy-34);ctx.lineTo(wx-9,wy);ctx.lineTo(wx+9,wy);ctx.closePath();ctx.fill();
+  if(i%5===0){ctx.fillStyle='rgba(255,205,110,0.9)';ctx.fillRect(wx+16,wy-9,5,6)}}
+ if(towers)for(const t of towers){const sx=t.x-dist;if(sx>-220&&sx<W+260)drawTower(sx,t)}
+ if(cans)for(const c of cans){if(c.taken)continue;const sx=c.x-dist;if(sx<-60||sx>W+60)continue;
+  const bob=Math.sin(time*3+c.x)*6;ctx.save();ctx.translate(sx,c.y+bob);
+  ctx.fillStyle='rgba(127,224,168,0.22)';ctx.beginPath();ctx.arc(0,0,30,0,TAU);ctx.fill();
+  ctx.fillStyle='#2e9e63';ctx.fillRect(-11,-14,22,28);ctx.fillStyle='#1f7046';ctx.fillRect(-11,-14,22,7);
+  ctx.fillStyle='#eafff2';ctx.font='bold 13px Georgia';ctx.textAlign='center';ctx.fillText('F',0,6);ctx.restore()}
+ for(const p of parts){ctx.globalAlpha=clamp(p.life,0,1);ctx.fillStyle=p.col;
+  ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,TAU);ctx.fill()}
+ ctx.globalAlpha=1;
+ // rain streaks, slanted by wind
+ const M=MISSIONS[mission];ctx.strokeStyle='rgba(170,205,255,0.4)';ctx.lineWidth=1.4;ctx.beginPath();
+ for(const r of rain){r.y+=620*0.016*(0.4+M.storm);r.x+=(windNow*90-160)*0.016;
+  if(r.y>H){r.y=-20;r.x=rnd()*W}if(r.x<-30)r.x=W+20;
+  ctx.moveTo(r.x,r.y);ctx.lineTo(r.x+(windNow*7-4),r.y+r.l)}ctx.stroke();
+ if(plane&&(state==='play'||state==='brief'||state==='clear'))
+   drawPlane(plane.x,plane.y,clamp(plane.vy*0.0011,-0.34,0.34));
+ if(flash>0){ctx.fillStyle='rgba(230,240,255,'+clamp(flash,0,0.55)+')';ctx.fillRect(0,0,W,H)}
+ ctx.restore();
+ if(state==='play'||state==='brief'||state==='clear')drawHUD();
+ if(state==='start')drawStart();else if(state==='brief')drawBrief();
+ else if(state==='clear')drawClear();else if(state==='end')drawEnd();
+ if(msgT>0&&state==='play'){ctx.globalAlpha=clamp(msgT,0,1);ctx.fillStyle='#ffe9a3';
+  ctx.font='bold 30px Georgia';ctx.textAlign='center';ctx.fillText(msg,W/2,150);ctx.globalAlpha=1}
+}
+function panel(x,y,w,h){ctx.fillStyle='rgba(6,14,30,0.72)';ctx.strokeStyle='rgba(255,215,106,0.55)';ctx.lineWidth=1.6;
+ ctx.beginPath();ctx.roundRect(x,y,w,h,12);ctx.fill();ctx.stroke()}
+function gauge(x,y,label,val,unit){panel(x,y,150,64);ctx.fillStyle='#9fc3e8';ctx.font='13px Georgia';ctx.textAlign='left';
+ ctx.fillText(label,x+14,y+22);ctx.fillStyle='#fff6d8';ctx.font='bold 30px Georgia';
+ ctx.fillText(val,x+14,y+54);ctx.font='15px Georgia';ctx.fillStyle='#9fc3e8';
+ ctx.fillText(unit,x+14+ctx.measureText(val).width+34,y+54)}
+function drawHUD(){const M=MISSIONS[mission];
+ gauge(22,20,'AIRSPEED',String(Math.round(plane.speed)),'km/h');
+ gauge(186,20,'ALTITUDE',String(Math.max(0,Math.round((coastY(plane.dist+plane.x)-plane.y)*1.4))),'m');
+ gauge(350,20,'HEADING',String(Math.round((plane.heading+360)%360)).padStart(3,'0')+'°','HDG');
+ // fuel bar — the mission clock
+ panel(22,98,478,58);ctx.fillStyle='#9fc3e8';ctx.font='13px Georgia';ctx.textAlign='left';
+ ctx.fillText('FUEL',36,120);ctx.fillStyle='rgba(255,255,255,0.14)';ctx.fillRect(92,106,360,16);
+ const fw=clamp(plane.fuel/110,0,1)*360;
+ ctx.fillStyle=plane.fuel<22?'#ff6b57':plane.fuel<45?'#ffb84d':'#7fe0a8';ctx.fillRect(92,106,fw,16);
+ ctx.fillStyle='#fff6d8';ctx.font='bold 16px Georgia';ctx.fillText(Math.round(plane.fuel)+'%',458,120);
+ ctx.fillStyle='#9fc3e8';ctx.font='13px Georgia';
+ ctx.fillText('THROTTLE '+Math.round(plane.throttle*100)+'%   W/S',36,146);
+ // wind forecast
+ panel(880,20,378,92);ctx.fillStyle='#9fc3e8';ctx.font='13px Georgia';ctx.textAlign='left';
+ ctx.fillText('WIND NOW',896,44);ctx.fillText('FORECAST →',896,86);
+ windArrow(1010,38,windNow);windArrow(1010,80,windNext);
+ ctx.fillStyle='#fff6d8';ctx.font='bold 17px Georgia';
+ ctx.fillText(windWord(windNow),1086,44);ctx.fillText(windWord(windNext),1086,86);
+ // mission + score + hull
+ panel(880,126,378,64);ctx.fillStyle='#ffe9a3';ctx.font='bold 19px Georgia';
+ ctx.fillText(M.name,896,152);ctx.fillStyle='#fff6d8';ctx.font='16px Georgia';
+ ctx.fillText('Beacons '+lit+' / '+M.beacons+'    Score '+score+'    Hull '+'♥'.repeat(Math.max(0,plane.hull)),896,178);
+ // next beacon direction
+ const nxt=towers.find(t=>!t.lit);
+ if(nxt){const d=Math.max(0,Math.round((nxt.x-150-plane.dist)/10));
+  ctx.fillStyle='rgba(255,233,163,0.92)';ctx.font='bold 18px Georgia';ctx.textAlign='center';
+  ctx.fillText('◆ next ring '+d+' m ◆',W/2,690)}
+}
+function windWord(w){return Math.abs(w)<0.22?'calm':w>0?'tailwind +'+w.toFixed(1):'headwind '+w.toFixed(1)}
+function windArrow(x,y,w){ctx.save();ctx.translate(x,y);ctx.strokeStyle=w>0?'#7fe0a8':'#ff9a7a';
+ ctx.lineWidth=3.4;const len=clamp(Math.abs(w)*46,7,58),dir=w>=0?1:-1;
+ ctx.beginPath();ctx.moveTo(-dir*len/2,0);ctx.lineTo(dir*len/2,0);
+ ctx.lineTo(dir*(len/2-9),-6);ctx.moveTo(dir*len/2,0);ctx.lineTo(dir*(len/2-9),6);ctx.stroke();ctx.restore()}
+function title(txt,y,size,col){ctx.fillStyle=col||'#fff3c4';ctx.font='bold '+size+'px Georgia';
+ ctx.textAlign='center';ctx.shadowColor='rgba(0,0,0,0.8)';ctx.shadowBlur=14;ctx.fillText(txt,W/2,y);ctx.shadowBlur=0}
+function drawStart(){ctx.fillStyle='rgba(4,8,20,0.45)';ctx.fillRect(0,0,W,H);
+ title('BEACON RUN',190,86);title('Against the Storm',248,40,'#ffd76a');
+ title('Three missions. Limited fuel. A coastline waiting for light.',306,24,'#cfe4ff');
+ panel(340,348,600,196);ctx.fillStyle='#eaf3ff';ctx.font='20px Georgia';ctx.textAlign='left';
+ const lines=['↑ ↓ or mouse — climb and dive through the gold rings',
+  'W / S — throttle. Fast burns fuel; slow saves it.',
+  'Read the wind FORECAST: tailwinds are free speed.',
+  'Grab green fuel cans. Relight every lighthouse.',
+  'M — mute sound'];
+ lines.forEach((l,i)=>ctx.fillText(l,376,392+i*34));
+ title('Press ENTER or click to fly',612,28,'#ffe9a3')}
+function drawBrief(){const M=MISSIONS[mission];ctx.fillStyle='rgba(4,8,20,0.5)';ctx.fillRect(0,0,W,H);
+ title(M.name,250,52);title(M.brief,316,25,'#cfe4ff');
+ title('Fuel '+M.fuel+'% · '+M.beacons+' beacons · storm level '+Math.round(M.storm*100)+'%',372,22,'#9fc3e8');
+ title('Press ENTER to take off',470,28,'#ffe9a3')}
+function drawClear(){ctx.fillStyle='rgba(4,8,20,0.45)';ctx.fillRect(0,0,W,H);
+ title('COAST RELIT',280,64);title(MISSIONS[mission].name+' complete · Score '+score,348,26,'#cfe4ff');
+ title('Press ENTER for the next mission',440,28,'#ffe9a3')}
+function drawEnd(){ctx.fillStyle='rgba(4,8,20,0.55)';ctx.fillRect(0,0,W,H);
+ const won=lit>=MISSIONS[2].beacons&&mission===2;
+ title(won?'THE COAST IS LIT':'THE DARK WINS THIS TIME',270,58,won?'#ffe9a3':'#ffb0a0');
+ title('Final score '+score+' · reached '+MISSIONS[mission].name,340,26,'#cfe4ff');
+ title('Press ENTER to fly again',440,28,'#ffe9a3')}
+
+// screenshot states for the dossier: real renders of this game's own code
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot==='play'||shot==='end'){startMission(1);state='play';score=2480;lit=2;
+ plane.y=300;plane.speed=228;plane.throttle=0.82;plane.fuel=63;plane.dist=2050;windNow=0.6;windNext=-0.9;
+ towers[0].lit=true;towers[0].passed=true;towers[1].lit=true;towers[1].passed=true;
+ towers[2].x=plane.dist+1180;towers[2].ringY=292;towers[3].x=plane.dist+2400;
+ burst(plane.x+190,270,'#ffd76a',26);say('LIGHTHOUSE RELIT  2 / 4');
+ if(shot==='end'){mission=2;lit=5;score=6930;state='end'}}
+let last=performance.now();
+function frame(now){const dt=clamp((now-last)/1000,0,0.05);last=now;update(dt);draw();requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script></body></html>
